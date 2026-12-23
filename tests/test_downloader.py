@@ -459,3 +459,11 @@ def test_camoufox_reads_the_page_when_navigation_never_finishes(
 
     assert navigation_timeouts == [camoufox_fallback.MAX_NAVIGATION_SECONDS * 1000]
     assert found == ["https://cdn.example/video.mp4"]
+
+
+def test_service_home_is_writable_for_the_browser() -> None:
+    unit = (Path(__file__).resolve().parents[1] / "deploy" / "ttd-bot.service").read_text(encoding="utf-8")
+    lines = unit.splitlines()
+    home = next(line.removeprefix("Environment=HOME=") for line in lines if line.startswith("Environment=HOME="))
+    writable = next(line.removeprefix("ReadWritePaths=") for line in lines if line.startswith("ReadWritePaths="))
+    assert home in writable.split()
