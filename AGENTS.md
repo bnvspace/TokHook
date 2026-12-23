@@ -5,7 +5,7 @@ These instructions apply to the whole TTD repository.
 ## Completion and release rule
 
 - If the requested task is completed, do not leave the finished change only in the working tree: commit it, push it, and deploy it.
-- Production deployment is performed by `.github/workflows/deploy.yml` after a push to `main`. A successful GitHub Actions deploy is the project deploy step.
+- Production deployment is performed by `.github/workflows/deploy.yml` after a push to `main`. A successful GitHub Actions deploy is the project deploy step. A push that changes only `*.md` files does not start the workflow: nothing is deployed and there is no run to wait for.
 - Do not commit `.env`, Telegram tokens, cookies, SSH keys, or any other secrets. Keep `.env` local and update the VPS secret configuration separately when explicitly required.
 - Preserve unrelated worktree changes. Stage only files belonging to the current task.
 

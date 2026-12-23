@@ -11,15 +11,15 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.client import HTTPException
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
-from typing import Callable, Iterable
-from urllib.error import HTTPError, URLError
+from typing import Callable
+from urllib.error import URLError
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
-
-from yt_dlp.utils import DownloadError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -71,12 +71,20 @@ MAX_MEDIA_BYTES = 128 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_PAGE_BYTES = 16 * 1024 * 1024
 MAX_PHOTO_IMAGES = 35
+PHOTO_DOWNLOAD_WORKERS = 6
 MAX_DOWNLOAD_SECONDS = 180
 MAX_REDIRECTS = 5
+# HTTPError and URLError are OSError; a response cut short (IncompleteRead) is not.
+REQUEST_ERRORS = (OSError, HTTPException)
 
 
 class TikTokDownloadError(RuntimeError):
     """Raised when the bot could not download media from TikTok."""
+
+
+class YtDlpError(RuntimeError):
+    """What the yt-dlp process said when it failed. yt-dlp runs as a separate process, so the bot
+    itself never imports it: the package is slow to load and stays in memory."""
 
 
 @dataclass(slots=True)
@@ -134,7 +142,6 @@ def download_tiktok_media(
         if images:
             return DownloadedMedia(videos=[], images=images)
 
-    info: object | None = None
     if on_stage:
         on_stage("Получаю медиа с TikTok")
     download_error = _run_yt_dlp(
@@ -145,9 +152,6 @@ def download_tiktok_media(
     )
 
     media_files = _collect_downloaded_media(download_dir)
-    if not media_files:
-        media_files = _collect_media_from_info(info, download_dir)
-
     if not media_files:
         if on_stage:
             on_stage("Ищу фотографии в публикации")
@@ -243,7 +247,7 @@ def resolve_tiktok_url(
                     "Ссылка перенаправляет не на TikTok-пост."
                 )
             return resolved_url
-    except (HTTPError, URLError, OSError):
+    except REQUEST_ERRORS:
         return url
 
 
@@ -260,59 +264,6 @@ def _collect_downloaded_media(download_dir: Path) -> list[Path]:
         )
     ]
     return sorted(files, key=lambda path: (path.stat().st_mtime, path.name))
-
-
-def _collect_media_from_info(info: object, download_dir: Path) -> list[Path]:
-    candidates: list[Path] = []
-    resolved_download_dir = download_dir.resolve()
-
-    def visit(node: object) -> None:
-        if not isinstance(node, dict):
-            return
-
-        for key in ("_filename", "filepath"):
-            value = node.get(key)
-            if isinstance(value, str):
-                path = Path(value)
-                if (
-                    path.exists()
-                    and path.suffix.lower() in MEDIA_EXTENSIONS
-                    and _is_path_inside(path, resolved_download_dir)
-                    and _media_file_is_within_limit(path)
-                ):
-                    candidates.append(path)
-
-        requested_downloads = node.get("requested_downloads")
-        if isinstance(requested_downloads, list):
-            for item in requested_downloads:
-                if isinstance(item, dict):
-                    value = item.get("filepath")
-                    if isinstance(value, str):
-                        path = Path(value)
-                        if (
-                            path.exists()
-                            and path.suffix.lower() in MEDIA_EXTENSIONS
-                            and _is_path_inside(path, resolved_download_dir)
-                            and _media_file_is_within_limit(path)
-                        ):
-                            candidates.append(path)
-
-        entries = node.get("entries")
-        if isinstance(entries, Iterable) and not isinstance(entries, (str, bytes)):
-            for entry in entries:
-                visit(entry)
-
-    visit(info)
-
-    unique_paths: list[Path] = []
-    seen: set[Path] = set()
-    for path in candidates:
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        unique_paths.append(path)
-    return unique_paths
 
 
 def _download_photo_post_images(
@@ -335,7 +286,7 @@ def _download_photo_post_images(
             timeout=_remaining_timeout(deadline, 30),
             deadline=deadline,
         )
-    except (HTTPError, URLError, OSError):
+    except REQUEST_ERRORS:
         webpage = ""
 
     image_urls = _extract_photo_image_urls(webpage)
@@ -353,36 +304,56 @@ def _download_photo_images(
     cookies_path: Path | None,
     deadline: float,
 ) -> list[Path]:
-    downloaded_images: list[Path] = []
-    for index, image_url in enumerate(image_urls[:MAX_PHOTO_IMAGES], start=1):
-        timeout = _remaining_timeout(deadline, 30)
-        if timeout <= 0:
-            break
-        try:
-            response = _open_url(
-                image_url,
-                cookies_path=cookies_path,
-                referer=page_url,
-                timeout=timeout,
-                public_media_only=True,
-                deadline=deadline,
-            )
-            with response:
-                content = _read_response_limited(
-                    response,
-                    MAX_IMAGE_BYTES,
-                    deadline=deadline,
-                )
-                if not content:
-                    continue
-                extension = _guess_image_extension(image_url, response.headers.get("Content-Type"))
-                target_path = download_dir / f"image_{index:02d}{extension}"
-                target_path.write_bytes(content)
-        except (HTTPError, URLError, OSError):
-            continue
-        downloaded_images.append(target_path)
+    """Download the photos of a post a few at a time, keeping their order in the post."""
 
-    return downloaded_images
+    numbered_urls = list(enumerate(image_urls[:MAX_PHOTO_IMAGES], start=1))
+    if not numbered_urls:
+        return []
+
+    def download(item: tuple[int, str]) -> Path | None:
+        index, image_url = item
+        return _download_photo_image(
+            image_url,
+            download_dir / f"image_{index:02d}",
+            page_url=page_url,
+            cookies_path=cookies_path,
+            deadline=deadline,
+        )
+
+    workers = min(PHOTO_DOWNLOAD_WORKERS, len(numbered_urls))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ttd-photo") as pool:
+        return [path for path in pool.map(download, numbered_urls) if path is not None]
+
+
+def _download_photo_image(
+    image_url: str,
+    target_without_extension: Path,
+    *,
+    page_url: str,
+    cookies_path: Path | None,
+    deadline: float,
+) -> Path | None:
+    timeout = _remaining_timeout(deadline, 30)
+    if timeout <= 0:
+        return None
+    try:
+        with _open_url(
+            image_url,
+            cookies_path=cookies_path,
+            referer=page_url,
+            timeout=timeout,
+            public_media_only=True,
+            deadline=deadline,
+        ) as response:
+            content = _read_response_limited(response, MAX_IMAGE_BYTES, deadline=deadline)
+            if not content:
+                return None
+            extension = _guess_image_extension(image_url, response.headers.get("Content-Type"))
+            target_path = target_without_extension.with_suffix(extension)
+            target_path.write_bytes(content)
+            return target_path
+    except REQUEST_ERRORS:
+        return None
 
 
 def _download_impersonated_photo_page(url: str, deadline: float) -> str:
@@ -671,9 +642,9 @@ def _run_yt_dlp(
     cookies_path: Path | None,
     *,
     timeout: float,
-) -> DownloadError | None:
+) -> YtDlpError | None:
     if timeout <= 0:
-        return DownloadError("yt-dlp exceeded the download deadline.")
+        return YtDlpError("yt-dlp exceeded the download deadline.")
 
     command = [
         sys.executable,
@@ -741,15 +712,15 @@ def _run_yt_dlp(
                 ):
                     if stream is not None:
                         stream.close()
-            return DownloadError("yt-dlp exceeded the download deadline.")
+            return YtDlpError("yt-dlp exceeded the download deadline.")
     except OSError as exc:
-        return DownloadError(f"Не удалось запустить yt-dlp: {exc}")
+        return YtDlpError(f"Не удалось запустить yt-dlp: {exc}")
 
     if process.returncode == 0:
         return None
 
     details = (stderr or stdout or "yt-dlp exited with an error").strip()
-    return DownloadError(details[-4_000:])
+    return YtDlpError(details[-4_000:])
 
 
 def _terminate_process_tree(process: subprocess.Popen) -> None:
@@ -857,7 +828,7 @@ def _guess_image_extension(url: str, content_type: str | None) -> str:
     return ".jpg"
 
 
-def _friendly_download_error(exc: DownloadError) -> str:
+def _friendly_download_error(exc: YtDlpError) -> str:
     message = str(exc).lower()
     if "login required" in message or "cookies" in message:
         return (

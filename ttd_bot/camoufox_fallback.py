@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlparse
@@ -36,6 +37,10 @@ LOGGER = logging.getLogger(__name__)
 _CAMOUFOX_LOCK = Lock()
 MAX_VIDEO_CANDIDATES = 8
 MAX_CAMOUFOX_SECONDS = 60
+# TikTok may never finish loading: the page is read after this long anyway, with time left to download.
+MAX_NAVIGATION_SECONDS = 30
+# The worker stops this much earlier than it would be killed, so what it downloaded is not lost.
+WORKER_SHUTDOWN_SECONDS = 5
 
 
 class CamoufoxUnavailable(RuntimeError):
@@ -56,12 +61,9 @@ def download_tiktok_media_with_camoufox(
 ) -> DownloadedMedia:
     """Open a TikTok page in Camoufox and download URLs exposed by its JS state."""
 
-    try:
-        from camoufox.sync_api import Camoufox
-    except ImportError as exc:
-        raise CamoufoxUnavailable(
-            "Camoufox не установлен в окружении бота."
-        ) from exc
+    # Only the worker process imports Camoufox: here it would stay in the bot's memory for good.
+    if find_spec("camoufox") is None:
+        raise CamoufoxUnavailable("Camoufox не установлен в окружении бота.")
 
     if deadline is None:
         deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
@@ -89,6 +91,8 @@ def _run_camoufox_process(
     profile_dir: Path,
     timeout: float,
 ) -> DownloadedMedia:
+    # A moment, not a duration: starting Python and importing Camoufox count towards it too.
+    worker_deadline = time.time() + max(timeout / 2, timeout - WORKER_SHUTDOWN_SECONDS)
     command = [
         sys.executable,
         "-m",
@@ -97,7 +101,7 @@ def _run_camoufox_process(
         page_url,
         str(download_dir),
         str(profile_dir),
-        str(max(0.01, timeout)),
+        str(worker_deadline),
     ]
     popen_kwargs: dict[str, object] = {
         "stdout": subprocess.PIPE,
@@ -167,10 +171,10 @@ def _download_with_camoufox(
     ) as context:
         page = context.pages[0] if context.pages else context.new_page()
         page.set_default_timeout(15_000)
-        page.set_default_navigation_timeout(60_000)
+        page.set_default_navigation_timeout(MAX_NAVIGATION_SECONDS * 1000)
 
         try:
-            navigation_timeout = _remaining_timeout(deadline, 60)
+            navigation_timeout = _remaining_timeout(deadline, MAX_NAVIGATION_SECONDS)
             if navigation_timeout <= 0:
                 return DownloadedMedia(videos=[], images=[])
             page.goto(
@@ -477,9 +481,9 @@ def _worker_main(arguments: list[str]) -> int:
 
     from camoufox.sync_api import Camoufox
 
-    page_url, download_dir, profile_dir, timeout_text = arguments[1:]
+    page_url, download_dir, profile_dir, deadline_text = arguments[1:]
     _set_parent_death_signal()
-    deadline = time.monotonic() + max(0.01, float(timeout_text))
+    deadline = time.monotonic() + float(deadline_text) - time.time()
     _download_with_camoufox(
         Camoufox,
         page_url=page_url,

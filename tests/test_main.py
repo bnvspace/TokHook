@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -11,6 +12,9 @@ from aiogram.types import BotDescription, BotShortDescription, Chat, Message, Us
 from ttd_bot import main, ui
 from ttd_bot.config import Settings
 from ttd_bot.rich import EditRichMessage, SendRichMessage
+
+# Taken before any test runs: what importing the bot alone has loaded.
+LOADED_WITH_THE_BOT = frozenset(sys.modules)
 
 
 LINK = "https://vt.tiktok.com/ZSVqrd8mD/"
@@ -630,3 +634,9 @@ def test_profile_setup_failure_does_not_stop_the_bot() -> None:
     asyncio.run(main.setup_bot_profile(bot))
 
     bot.set_my_description.assert_not_awaited()
+
+
+def test_bot_process_does_not_load_the_heavy_packages() -> None:
+    """yt-dlp and Camoufox run as separate processes: imported into the bot they would only slow
+    its start down and stay in its memory."""
+    assert not {"yt_dlp", "camoufox", "playwright", "curl_cffi"} & LOADED_WITH_THE_BOT

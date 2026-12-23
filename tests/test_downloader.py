@@ -1,14 +1,17 @@
 import subprocess
+import threading
+import time
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from ttd_bot import camoufox_fallback, downloader
 from ttd_bot.downloader import (
     MAX_IMAGE_BYTES,
     MAX_MEDIA_BYTES,
     TikTokDownloadError,
-    _collect_media_from_info,
     _collect_downloaded_media,
     _extract_photo_image_urls,
     _read_response_limited,
@@ -291,9 +294,146 @@ def test_collect_media_ignores_oversize_files_and_external_paths(tmp_path: Path)
 
     try:
         assert _collect_downloaded_media(tmp_path) == [inside]
-        assert _collect_media_from_info(
-            {"_filename": str(outside), "entries": [{"filepath": str(inside)}]},
-            tmp_path,
-        ) == [inside]
     finally:
         outside.unlink(missing_ok=True)
+
+
+def test_photos_download_in_parallel_and_keep_the_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    together = threading.Barrier(2, timeout=10)
+
+    class DummyResponse:
+        headers = {"Content-Type": "image/jpeg"}
+
+        def __init__(self, content: bytes) -> None:
+            self.content = content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, size: int) -> bytes:
+            content, self.content = self.content, b""
+            return content
+
+    def open_url(url: str, **kwargs) -> DummyResponse:
+        if url.endswith("broken"):
+            raise OSError("no such photo")
+        if url.endswith("cut-short"):
+            raise IncompleteRead(b"half")
+        # The first two photos wait for each other: one at a time they would never get through.
+        if url.endswith(("photo-1", "photo-2")):
+            together.wait()
+        return DummyResponse(url.encode())
+
+    monkeypatch.setattr(downloader, "_open_url", open_url)
+    urls = [f"https://cdn.example/{name}" for name in ("photo-1", "photo-2", "broken", "cut-short", "photo-5")]
+
+    images = downloader._download_photo_images(
+        urls, "https://www.tiktok.com/@name/video/42", tmp_path, None, time.monotonic() + 30
+    )
+
+    assert [path.name for path in images] == ["image_01.jpg", "image_02.jpg", "image_05.jpg"]
+    assert [path.read_bytes().decode() for path in images] == [urls[0], urls[1], urls[4]]
+
+
+def test_photos_stop_at_the_deadline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(downloader, "_open_url", lambda url, **kwargs: opened.append(url))
+
+    images = downloader._download_photo_images(
+        ["https://cdn.example/1.jpg"], "https://www.tiktok.com/", tmp_path, None, time.monotonic() - 1
+    )
+
+    assert images == []
+    assert opened == []
+
+
+@pytest.mark.parametrize(("timeout", "worker_timeout"), [(60, 55), (4, 2)])
+def test_camoufox_worker_stops_before_it_is_killed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, timeout: float, worker_timeout: float
+) -> None:
+    commands: list[list[str]] = []
+    waits: list[float] = []
+
+    class FakeProcess:
+        pid = 123
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            waits.append(timeout)
+            return "", ""
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        return FakeProcess()
+
+    monkeypatch.setattr(camoufox_fallback.subprocess, "Popen", popen)
+    monkeypatch.setattr(camoufox_fallback.time, "time", lambda: 1_000.0)
+
+    camoufox_fallback._run_camoufox_process(
+        page_url="https://www.tiktok.com/@name/video/42",
+        download_dir=tmp_path,
+        profile_dir=tmp_path / "profile",
+        timeout=timeout,
+    )
+
+    assert float(commands[0][-1]) == 1_000 + worker_timeout
+    assert waits == [timeout]
+
+
+def test_camoufox_reads_the_page_when_navigation_never_finishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    navigation_timeouts: list[int] = []
+
+    class FakePage:
+        def set_default_timeout(self, value) -> None: ...
+
+        def set_default_navigation_timeout(self, value) -> None: ...
+
+        def wait_for_timeout(self, value) -> None: ...
+
+        def goto(self, url, wait_until, timeout) -> None:
+            navigation_timeouts.append(timeout)
+            raise RuntimeError("navigation timeout")
+
+        def content(self) -> str:
+            return (
+                '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+                '{"video": {"playAddr": "https://cdn.example/video.mp4"}}</script>'
+            )
+
+        def locator(self, name):
+            return SimpleNamespace(count=lambda: 0)
+
+    class FakeContext:
+        pages = [FakePage()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    found: list[str] = []
+
+    def download_urls(context, candidates, **kwargs):
+        found.extend(candidates.videos)
+        return downloader.DownloadedMedia(videos=[], images=[])
+
+    monkeypatch.setattr(camoufox_fallback, "_download_media_urls", download_urls)
+
+    camoufox_fallback._download_with_camoufox(
+        lambda **kwargs: FakeContext(),
+        page_url="https://www.tiktok.com/@name/video/42",
+        download_dir=tmp_path / "out",
+        profile_dir=tmp_path / "profile",
+        deadline=time.monotonic() + 55,
+    )
+
+    assert navigation_timeouts == [camoufox_fallback.MAX_NAVIGATION_SECONDS * 1000]
+    assert found == ["https://cdn.example/video.mp4"]
