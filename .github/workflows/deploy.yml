@@ -51,6 +51,8 @@ jobs:
       VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
       APP_DIR: /opt/ttd-bot
       SERVICE_NAME: ttd-bot.service
+      # The browser the pinned camoufox package can start: from 159 on its program file has another name.
+      CAMOUFOX_BROWSER: official/stable/158.0.1-beta.41
 
     steps:
       - name: Checkout
@@ -86,7 +88,7 @@ jobs:
           set -euo pipefail
           archive="ttd-bot-${GITHUB_SHA}.tar.gz"
           ssh -p 22 "$VPS_USER@$VPS_HOST" \
-            "ARCHIVE='$archive' RELEASE_SHA='$GITHUB_SHA' APP_DIR='$APP_DIR' SERVICE_NAME='$SERVICE_NAME' bash -s" <<'REMOTE'
+            "ARCHIVE='$archive' RELEASE_SHA='$GITHUB_SHA' APP_DIR='$APP_DIR' SERVICE_NAME='$SERVICE_NAME' CAMOUFOX_BROWSER='$CAMOUFOX_BROWSER' bash -s" <<'REMOTE'
           set -euo pipefail
 
           release_dir="$APP_DIR/releases/$RELEASE_SHA"
@@ -138,10 +140,16 @@ jobs:
           chown ttd-bot:ttd-bot "$APP_DIR/tmp" "$APP_DIR/.cache"
           cp "$stage_dir/requirements.txt" "$APP_DIR/requirements.txt"
           cp "$stage_dir/requirements.lock" "$APP_DIR/requirements.lock"
-          runuser -u ttd-bot -- env \
-            HOME="$APP_DIR" \
-            XDG_CACHE_HOME="$APP_DIR/.cache" \
-            "$APP_DIR/.venv/bin/python3" -m camoufox fetch
+          # No stdin: this script itself is being read from it.
+          bot_python() {
+            runuser -u ttd-bot -- env \
+              HOME="$APP_DIR" \
+              XDG_CACHE_HOME="$APP_DIR/.cache" \
+              "$APP_DIR/.venv/bin/python3" "$@" </dev/null
+          }
+          bot_python -m camoufox set "$CAMOUFOX_BROWSER"
+          bot_python -m camoufox fetch
+          bot_python -c 'from camoufox.pkgman import launch_path; print("camoufox=" + launch_path())'
 
           if [ -f "$service_unit" ]; then
             cp -a "$service_unit" "$previous_service_unit"

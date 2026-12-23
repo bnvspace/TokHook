@@ -74,4 +74,4 @@ gh run list --repo bnvspace/ttd --limit 1
 gh run watch <run-id> --repo bnvspace/ttd --exit-status
 ```
 
-The push triggers `.github/workflows/deploy.yml`, which installs dependencies, refreshes Camoufox, updates `/opt/ttd-bot`, restarts `ttd-bot.service`, and checks that the service is active. After the workflow succeeds, verify the live tree and service on the VPS; never print secrets while doing so.
+The push triggers `.github/workflows/deploy.yml`, which installs dependencies, installs the pinned Camoufox browser (`CAMOUFOX_BROWSER`; change it together with the `camoufox` package), updates `/opt/ttd-bot`, restarts `ttd-bot.service`, and checks that the service is active. After the workflow succeeds, verify the live tree and service on the VPS; never print secrets while doing so.

@@ -126,7 +126,7 @@ def _run_camoufox_process(
             pass
 
     try:
-        process.communicate(timeout=max(0.01, timeout))
+        _, stderr = process.communicate(timeout=max(0.01, timeout))
     except subprocess.TimeoutExpired:
         _terminate_process_tree(process)
         try:
@@ -142,7 +142,8 @@ def _run_camoufox_process(
         return DownloadedMedia(videos=[], images=[])
 
     if process.returncode != 0:
-        LOGGER.warning("Camoufox worker failed with exit code %s", process.returncode)
+        reason = (stderr or "").strip().splitlines()[-1:] or ["no output"]
+        LOGGER.warning("Camoufox worker failed with exit code %s: %s", process.returncode, reason[0][:500])
         return DownloadedMedia(videos=[], images=[])
 
     media_files = _collect_downloaded_media(download_dir)
@@ -262,7 +263,10 @@ def _extract_media_urls(webpage: str) -> _MediaUrls:
                 }:
                     add_url(videos, value)
                 elif normalized_key == "imageurl":
-                    add_url(images, value)
+                    # The list holds mirrors of one photo: taking them all sent every photo twice.
+                    mirrors: list[str] = []
+                    add_url(mirrors, value)
+                    images.extend(mirrors[:1])
                 visit(value)
             return
 

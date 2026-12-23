@@ -115,7 +115,8 @@ def test_extract_media_urls_reads_video_and_image_post_data() -> None:
               },
               "imagePost": {
                 "images": [
-                  {"imageURL": {"urlList": ["https://cdn.example/image.jpg"]}}
+                  {"imageURL": {"urlList": ["https://cdn.example/image.jpg", "https://mirror.example/image.jpg"]}},
+                  {"imageURL": {"urlList": ["https://cdn.example/second.jpg"]}}
                 ]
               }
             }
@@ -129,7 +130,7 @@ def test_extract_media_urls_reads_video_and_image_post_data() -> None:
     candidates = _extract_media_urls(webpage)
 
     assert candidates.videos == ["https://cdn.example/video.mp4"]
-    assert candidates.images == ["https://cdn.example/image.jpg"]
+    assert candidates.images == ["https://cdn.example/image.jpg", "https://cdn.example/second.jpg"]
 
 
 def test_resolve_tiktok_url_returns_redirect_target_for_short_link(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -383,6 +384,27 @@ def test_camoufox_worker_stops_before_it_is_killed(
 
     assert float(commands[0][-1]) == 1_000 + worker_timeout
     assert waits == [timeout]
+
+
+def test_camoufox_worker_failure_reason_is_logged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    process = SimpleNamespace(
+        pid=123,
+        returncode=1,
+        communicate=lambda timeout=None: ("", "Traceback\nCamoufoxNotInstalled: no browser\n"),
+    )
+    monkeypatch.setattr(camoufox_fallback.subprocess, "Popen", lambda *args, **kwargs: process)
+
+    media = camoufox_fallback._run_camoufox_process(
+        page_url="https://www.tiktok.com/@name/video/42",
+        download_dir=tmp_path,
+        profile_dir=tmp_path / "profile",
+        timeout=10,
+    )
+
+    assert media.is_empty
+    assert "CamoufoxNotInstalled: no browser" in caplog.text
 
 
 def test_camoufox_reads_the_page_when_navigation_never_finishes(
